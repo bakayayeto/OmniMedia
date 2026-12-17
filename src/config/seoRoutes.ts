@@ -111,8 +111,17 @@ export const SEO_ROUTE_LIST: SeoRouteConfig[] = [
   SEO_ROUTES['/media-downloader'],
 ];
 
-export function resolveSeoRoute(pathname: string): SeoRouteConfig {
-  const normalized = pathname.toLowerCase().replace(/\/+$/, '') || '/';
+export function resolveSeoRoute(pathname: string, hash?: string): SeoRouteConfig {
+  // Support subpath static hosting (e.g. /omnimedia/#/heic-to-jpg)
+  if (hash && hash.startsWith('#/')) {
+    const hashPath = hash.slice(1).toLowerCase().replace(/\/+$/, '') || '/';
+    if (hashPath in SEO_ROUTES) {
+      return SEO_ROUTES[hashPath as SeoRoutePath];
+    }
+  }
+
+  const stripped = pathname.toLowerCase().replace(/^\/omnimedia(?=\/|$)/, '') || '/';
+  const normalized = stripped.replace(/\/+$/, '') || '/';
   if (normalized in SEO_ROUTES) {
     return SEO_ROUTES[normalized as SeoRoutePath];
   }

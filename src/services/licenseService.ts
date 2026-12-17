@@ -10,7 +10,7 @@ export const FREE_TIER_LIMITS = {
 } as const;
 
 export const DESKTOP_RELEASE_URL =
-  'https://github.com/omnimedia-suite/omnimedia/releases/latest';
+  'https://github.com/bakayayeto/OmniMedia/releases/latest';
 
 export function formatLicenseKeyInput(raw: string): string {
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');

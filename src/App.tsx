@@ -72,7 +72,10 @@ export const App: React.FC = () => {
   const desktop = isTauriRuntime();
 
   const [routeConfig, setRouteConfig] = useState<SeoRouteConfig>(() =>
-    resolveSeoRoute(typeof window !== 'undefined' ? window.location.pathname : '/')
+    resolveSeoRoute(
+      typeof window !== 'undefined' ? window.location.pathname : '/',
+      typeof window !== 'undefined' ? window.location.hash : undefined
+    )
   );
   const [jobs, setJobs] = useState<MediaJob[]>([]);
   const [license, setLicense] = useState<LicenseState>(() => loadLicenseState());
@@ -99,11 +102,15 @@ export const App: React.FC = () => {
 
   // Handle browser back/forward navigation for programmatic SEO routes
   useEffect(() => {
-    const handlePopState = () => {
-      setRouteConfig(resolveSeoRoute(window.location.pathname));
+    const handleNavChange = () => {
+      setRouteConfig(resolveSeoRoute(window.location.pathname, window.location.hash));
     };
-    window.addEventListener('popstate', handlePopState);
-    return () => window.removeEventListener('popstate', handlePopState);
+    window.addEventListener('popstate', handleNavChange);
+    window.addEventListener('hashchange', handleNavChange);
+    return () => {
+      window.removeEventListener('popstate', handleNavChange);
+      window.removeEventListener('hashchange', handleNavChange);
+    };
   }, []);
 
   // Initialize Tauri desktop output directory, sidecar check, and live progress listener
@@ -141,8 +148,14 @@ export const App: React.FC = () => {
   }, [desktop]);
 
   const navigateToRoute = (path: SeoRoutePath) => {
-    if (typeof window !== 'undefined' && window.location.pathname !== path) {
-      window.history.pushState({}, '', path);
+    if (typeof window !== 'undefined') {
+      const isSubpathHosted = window.location.pathname.toLowerCase().startsWith('/omnimedia');
+      if (isSubpathHosted) {
+        const targetHash = path === '/' ? '' : `#${path}`;
+        window.history.replaceState({}, '', `/omnimedia/${targetHash}`);
+      } else if (window.location.pathname !== path) {
+        window.history.pushState({}, '', path);
+      }
     }
     setRouteConfig(resolveSeoRoute(path));
   };

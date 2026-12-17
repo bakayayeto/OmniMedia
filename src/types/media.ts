@@ -5,6 +5,7 @@ export type JobStatus =
   | 'inspecting'
   | 'processing'
   | 'completed'
+  | 'stopped'
   | 'error'
   | 'desktop-required';
 
@@ -67,6 +68,8 @@ export interface MediaJob {
   progress: number;
   stageLabel: string;
   outputPath?: string;
+  queueFolder?: string;
+  savedFileCount?: number;
   outputBlobUrl?: string;
   outputFileName?: string;
   extractedEntries?: ExtractedEntry[];

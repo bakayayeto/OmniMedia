@@ -1,15 +1,69 @@
+use chrono::Local;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tar::Archive;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::oneshot;
 use zip::ZipArchive;
+
+static QUEUE_RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub struct ActiveJobEntry {
+    cancel_tx: Option<oneshot::Sender<()>>,
+    cancel_flag: Arc<AtomicBool>,
+    queue_folder: String,
+}
+
+#[derive(Default)]
+pub struct ActiveJobRegistry {
+    jobs: Arc<Mutex<HashMap<String, ActiveJobEntry>>>,
+}
+
+impl ActiveJobRegistry {
+    fn register(&self, job_id: &str, queue_folder: String) -> (oneshot::Receiver<()>, Arc<AtomicBool>) {
+        let (tx, rx) = oneshot::channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.jobs.lock() {
+            map.insert(
+                job_id.to_string(),
+                ActiveJobEntry {
+                    cancel_tx: Some(tx),
+                    cancel_flag: Arc::clone(&flag),
+                    queue_folder,
+                },
+            );
+        }
+        (rx, flag)
+    }
+
+    fn unregister(&self, job_id: &str) {
+        if let Ok(mut map) = self.jobs.lock() {
+            map.remove(job_id);
+        }
+    }
+
+    fn cancel(&self, job_id: &str) -> Option<String> {
+        if let Ok(mut map) = self.jobs.lock() {
+            if let Some(entry) = map.get_mut(job_id) {
+                entry.cancel_flag.store(true, Ordering::SeqCst);
+                if let Some(tx) = entry.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+                return Some(entry.queue_folder.clone());
+            }
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,15 +72,18 @@ pub struct ProgressEvent {
     pub percent: f64,
     pub stage: String,
     pub detail: String,
+    pub queue_folder: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConvertResult {
     pub output_path: String,
+    pub queue_folder: String,
     pub output_size: u64,
     pub input_size: u64,
     pub command_used: String,
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,9 +98,11 @@ pub struct ExtractedFileEntry {
 #[serde(rename_all = "camelCase")]
 pub struct ExtractResult {
     pub output_dir: String,
+    pub queue_folder: String,
     pub file_count: usize,
     pub total_bytes: u64,
     pub entries: Vec<ExtractedFileEntry>,
+    pub stopped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -73,9 +132,20 @@ pub struct UrlInspectResult {
 #[serde(rename_all = "camelCase")]
 pub struct DownloadResult {
     pub output_path: String,
+    pub queue_folder: String,
     pub output_size: u64,
+    pub file_count: usize,
     pub title: Option<String>,
     pub command_used: String,
+    pub stopped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelResult {
+    pub job_id: String,
+    pub queue_folder: Option<String>,
+    pub preserved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +163,7 @@ fn emit_progress(
     percent: f64,
     stage: &str,
     detail: impl Into<String>,
+    queue_folder: Option<&str>,
 ) {
     let clamped = percent.clamp(0.0, 100.0);
     let _ = app.emit(
@@ -102,6 +173,7 @@ fn emit_progress(
             percent: clamped,
             stage: stage.to_string(),
             detail: detail.into(),
+            queue_folder: queue_folder.map(String::from),
         },
     );
 }
@@ -216,9 +288,136 @@ fn auto_sort_subfolder(category_or_ext: &str) -> &'static str {
         "mp4" | "webm" | "mov" | "mkv" | "video" => "Video",
         "mp3" | "wav" | "flac" | "m4a" | "ogg" | "audio" => "Audio",
         "png" | "jpg" | "jpeg" | "webp" | "avif" | "images" => "Images",
-        "archive" => "Archives",
+        "archive" | "zip" | "tar" | "tar-gz" | "gz" => "Archives",
         _ => "Exports",
     }
+}
+
+fn sanitize_folder_segment(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    let mut prev_sep = false;
+
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_sep = false;
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() {
+        "item".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn derive_url_label(url: &str) -> String {
+    let stripped = url
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_start_matches("www.");
+    let no_query = stripped.split(['?', '#']).next().unwrap_or(stripped);
+    let parts: Vec<&str> = no_query
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return "media".to_string();
+    }
+    let host = parts[0].split('.').next().unwrap_or("web");
+    let tail = parts
+        .iter()
+        .rev()
+        .find(|seg| seg.len() >= 3 && **seg != "p" && **seg != "reel" && **seg != "watch")
+        .copied()
+        .unwrap_or("asset");
+    if tail == host {
+        sanitize_folder_segment(host, 32)
+    } else {
+        sanitize_folder_segment(&format!("{host}_{tail}"), 36)
+    }
+}
+
+/// Creates a dedicated format folder + unique isolated per-queue subfolder:
+///   <base>/[AutoSortCategory/]<OperationGroup>/<FORMAT>/<YYYY-MM-DD_HH-MM-SS>_<label>_Q<seq>/
+/// Every queue run gets its own folder, and stopped/finished folders are always preserved intact.
+fn create_isolated_queue_dir(
+    app: &AppHandle,
+    output_dir: Option<String>,
+    auto_sort: bool,
+    operation_group: &str,
+    format_label: &str,
+    item_label: &str,
+    job_id: &str,
+) -> Result<PathBuf, String> {
+    let mut root = resolve_output_dir(app, output_dir)?;
+    let fmt_folder = format_label
+        .trim()
+        .trim_start_matches('.')
+        .to_uppercase()
+        .replace('.', "-");
+    let fmt_folder = if fmt_folder.is_empty() {
+        "MEDIA".to_string()
+    } else {
+        fmt_folder
+    };
+
+    if auto_sort {
+        root = root.join(auto_sort_subfolder(&fmt_folder));
+    }
+
+    // Dedicated operation + format folder (e.g. Converted/JPG, Downloaded/PNG, Extracted/ZIP)
+    let format_root = root.join(operation_group).join(&fmt_folder);
+
+    // Unique per-queue isolated folder name
+    let timestamp = Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+    let clean_label = sanitize_folder_segment(item_label, 36);
+    let seq = QUEUE_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let short_id: String = job_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect();
+    let suffix = if short_id.is_empty() {
+        format!("Q{seq:02}")
+    } else {
+        format!("Q{seq:02}_{short_id}")
+    };
+
+    let mut queue_dir = format_root.join(format!("{timestamp}_{clean_label}_{suffix}"));
+    let mut attempt = 1u32;
+    while queue_dir.exists() {
+        attempt += 1;
+        queue_dir = format_root.join(format!("{timestamp}_{clean_label}_{suffix}_{attempt}"));
+    }
+
+    fs::create_dir_all(&queue_dir)
+        .map_err(|e| format!("Failed to create isolated queue folder: {e}"))?;
+    Ok(queue_dir)
+}
+
+fn dir_files_summary(dir: &Path) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    count += 1;
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    (count, total)
 }
 
 fn parse_ffmpeg_timestamp(ts: &str) -> Option<f64> {
@@ -411,6 +610,19 @@ fn safe_join_archive_path(dest_root: &Path, entry_path: &Path) -> Result<PathBuf
 }
 
 #[tauri::command]
+pub async fn cancel_job(
+    registry: State<'_, ActiveJobRegistry>,
+    job_id: String,
+) -> Result<CancelResult, String> {
+    let queue_folder = registry.cancel(&job_id);
+    Ok(CancelResult {
+        job_id,
+        queue_folder,
+        preserved: true,
+    })
+}
+
+#[tauri::command]
 pub async fn get_default_output_dir(app: AppHandle) -> Result<String, String> {
     let dir = resolve_output_dir(&app, None)?;
     Ok(dir.to_string_lossy().to_string())
@@ -442,6 +654,7 @@ pub async fn check_sidecars(app: AppHandle) -> Result<SidecarStatus, String> {
 #[tauri::command]
 pub async fn convert_media(
     app: AppHandle,
+    registry: State<'_, ActiveJobRegistry>,
     job_id: String,
     input_path: String,
     output_format: String,
@@ -455,29 +668,39 @@ pub async fn convert_media(
     }
 
     let input_size = fs::metadata(&input).map(|m| m.len()).unwrap_or(0);
-    let mut target_dir = resolve_output_dir(&app, output_dir)?;
-    if auto_sort.unwrap_or(false) {
-        target_dir = target_dir.join(auto_sort_subfolder(&output_format));
-        fs::create_dir_all(&target_dir)
-            .map_err(|e| format!("Failed to create auto-sort directory: {e}"))?;
-    }
-
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("omnimedia_output");
     let normalized_ext = output_format.trim().trim_start_matches('.').to_lowercase();
-    let mut output_path = target_dir.join(format!("{stem}.{normalized_ext}"));
 
-    if output_path == input {
-        output_path = target_dir.join(format!("{stem}_converted.{normalized_ext}"));
-    }
+    // Dedicated format folder + unique isolated per-queue subfolder
+    let queue_dir = create_isolated_queue_dir(
+        &app,
+        output_dir,
+        auto_sort.unwrap_or(false),
+        "Converted",
+        &normalized_ext,
+        stem,
+        &job_id,
+    )?;
+    let queue_folder_str = queue_dir.to_string_lossy().to_string();
+    let output_path = queue_dir.join(format!("{stem}.{normalized_ext}"));
+
+    let (mut cancel_rx, _cancel_flag) = registry.register(&job_id, queue_folder_str.clone());
 
     let ffmpeg_bin = resolve_sidecar_binary(&app, "ffmpeg");
     let args = build_ffmpeg_args(&input, &output_path, &normalized_ext, &preset_quality);
     let command_used = format!("ffmpeg {}", args.join(" "));
 
-    emit_progress(&app, &job_id, 4.0, "starting", "Launching local FFmpeg sidecar");
+    emit_progress(
+        &app,
+        &job_id,
+        4.0,
+        "starting",
+        "Launching local FFmpeg sidecar",
+        Some(&queue_folder_str),
+    );
 
     let mut cmd = Command::new(&ffmpeg_bin);
     cmd.args(&args)
@@ -486,69 +709,114 @@ pub async fn convert_media(
         .stderr(Stdio::piped());
     configure_hidden_window(&mut cmd);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "Could not launch ffmpeg ({}): {e}. Place ffmpeg binary in src-tauri/binaries/ or install on PATH.",
-            ffmpeg_bin.display()
-        )
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            registry.unregister(&job_id);
+            return Err(format!(
+                "Could not launch ffmpeg ({}): {e}. Place ffmpeg binary in src-tauri/binaries/ or install on PATH.",
+                ffmpeg_bin.display()
+            ));
+        }
+    };
 
-    let mut stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "Failed to attach to ffmpeg progress stream".to_string())?;
+    let mut stderr = match child.stderr.take() {
+        Some(s) => s,
+        None => {
+            registry.unregister(&job_id);
+            return Err("Failed to attach to ffmpeg progress stream".to_string());
+        }
+    };
 
     let mut total_duration_secs: Option<f64> = None;
     let mut buffer = [0u8; 2048];
     let mut line_acc = String::new();
     let mut last_error_lines: Vec<String> = Vec::new();
+    let mut was_stopped = false;
 
     loop {
-        let bytes_read = stderr
-            .read(&mut buffer)
-            .await
-            .map_err(|e| format!("Error reading ffmpeg output: {e}"))?;
-        if bytes_read == 0 {
-            break;
-        }
-        let chunk = String::from_utf8_lossy(&buffer[..bytes_read]);
-        line_acc.push_str(&chunk);
-
-        while let Some(pos) = line_acc.find(['\r', '\n']) {
-            let line = line_acc[..pos].trim().to_string();
-            line_acc.drain(..=pos);
-            if line.is_empty() {
-                continue;
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                was_stopped = true;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break;
             }
-
-            if total_duration_secs.is_none() {
-                if let Some(dur_str) = extract_after_token(&line, "Duration: ") {
-                    total_duration_secs = parse_ffmpeg_timestamp(dur_str);
-                }
-            }
-
-            if let Some(time_str) = extract_after_token(&line, "time=") {
-                if let (Some(current), Some(total)) =
-                    (parse_ffmpeg_timestamp(time_str), total_duration_secs)
-                {
-                    if total > 0.0 {
-                        let pct = ((current / total) * 100.0).clamp(5.0, 99.0);
-                        emit_progress(
-                            &app,
-                            &job_id,
-                            pct,
-                            "transcoding",
-                            format!("Encoding {normalized_ext} ({pct:.0}%)"),
-                        );
+            read_res = stderr.read(&mut buffer) => {
+                let bytes_read = match read_res {
+                    Ok(n) => n,
+                    Err(e) => {
+                        registry.unregister(&job_id);
+                        return Err(format!("Error reading ffmpeg output: {e}"));
                     }
+                };
+                if bytes_read == 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buffer[..bytes_read]);
+                line_acc.push_str(&chunk);
+
+                while let Some(pos) = line_acc.find(['\r', '\n']) {
+                    let line = line_acc[..pos].trim().to_string();
+                    line_acc.drain(..=pos);
+                    if line.is_empty() {
+                        continue;
+                    }
+
+                    if total_duration_secs.is_none() {
+                        if let Some(dur_str) = extract_after_token(&line, "Duration: ") {
+                            total_duration_secs = parse_ffmpeg_timestamp(dur_str);
+                        }
+                    }
+
+                    if let Some(time_str) = extract_after_token(&line, "time=") {
+                        if let (Some(current), Some(total)) =
+                            (parse_ffmpeg_timestamp(time_str), total_duration_secs)
+                        {
+                            if total > 0.0 {
+                                let pct = ((current / total) * 100.0).clamp(5.0, 99.0);
+                                emit_progress(
+                                    &app,
+                                    &job_id,
+                                    pct,
+                                    "transcoding",
+                                    format!("Encoding {normalized_ext} ({pct:.0}%)"),
+                                    Some(&queue_folder_str),
+                                );
+                            }
+                        }
+                    }
+
+                    if last_error_lines.len() >= 12 {
+                        last_error_lines.remove(0);
+                    }
+                    last_error_lines.push(line);
                 }
             }
-
-            if last_error_lines.len() >= 12 {
-                last_error_lines.remove(0);
-            }
-            last_error_lines.push(line);
         }
+    }
+
+    registry.unregister(&job_id);
+
+    if was_stopped {
+        // Leave the isolated queue folder completely intact on disk
+        let output_size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+        emit_progress(
+            &app,
+            &job_id,
+            0.0,
+            "stopped",
+            "Stopped — queue folder preserved",
+            Some(&queue_folder_str),
+        );
+        return Ok(ConvertResult {
+            output_path: queue_folder_str.clone(),
+            queue_folder: queue_folder_str,
+            output_size,
+            input_size,
+            command_used,
+            stopped: true,
+        });
     }
 
     let status = child
@@ -562,13 +830,22 @@ pub async fn convert_media(
     }
 
     let output_size = fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
-    emit_progress(&app, &job_id, 100.0, "completed", "Conversion complete");
+    emit_progress(
+        &app,
+        &job_id,
+        100.0,
+        "completed",
+        "Conversion complete",
+        Some(&queue_folder_str),
+    );
 
     Ok(ConvertResult {
         output_path: output_path.to_string_lossy().to_string(),
+        queue_folder: queue_folder_str,
         output_size,
         input_size,
         command_used,
+        stopped: false,
     })
 }
 
@@ -577,14 +854,20 @@ fn extract_zip_sync(
     job_id: &str,
     archive_path: &Path,
     dest_root: &Path,
-) -> Result<(Vec<ExtractedFileEntry>, u64), String> {
+    cancel_flag: &AtomicBool,
+) -> Result<(Vec<ExtractedFileEntry>, u64, bool), String> {
     let file = File::open(archive_path).map_err(|e| format!("Failed to open zip archive: {e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {e}"))?;
     let total_entries = archive.len().max(1);
     let mut entries = Vec::new();
     let mut total_bytes: u64 = 0;
+    let folder_str = dest_root.to_string_lossy().to_string();
 
     for i in 0..archive.len() {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Ok((entries, total_bytes, true));
+        }
+
         let mut entry = archive
             .by_index(i)
             .map_err(|e| format!("Failed reading ZIP entry #{i}: {e}"))?;
@@ -628,10 +911,11 @@ fn extract_zip_sync(
             pct.min(99.0),
             "extracting",
             format!("Extracted {}/{total_entries} entries", i + 1),
+            Some(&folder_str),
         );
     }
 
-    Ok((entries, total_bytes))
+    Ok((entries, total_bytes, false))
 }
 
 fn extract_tar_reader_sync<R: Read>(
@@ -639,17 +923,23 @@ fn extract_tar_reader_sync<R: Read>(
     job_id: &str,
     reader: R,
     dest_root: &Path,
-) -> Result<(Vec<ExtractedFileEntry>, u64), String> {
+    cancel_flag: &AtomicBool,
+) -> Result<(Vec<ExtractedFileEntry>, u64, bool), String> {
     let mut archive = Archive::new(reader);
     let mut entries = Vec::new();
     let mut total_bytes: u64 = 0;
     let mut count: usize = 0;
+    let folder_str = dest_root.to_string_lossy().to_string();
 
     let raw_entries = archive
         .entries()
         .map_err(|e| format!("Failed reading TAR archive entries: {e}"))?;
 
     for item in raw_entries {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Ok((entries, total_bytes, true));
+        }
+
         let mut entry = item.map_err(|e| format!("Corrupt TAR entry: {e}"))?;
         let entry_type = entry.header().entry_type();
 
@@ -697,16 +987,18 @@ fn extract_tar_reader_sync<R: Read>(
                 (count as f64).min(95.0),
                 "extracting",
                 format!("Extracted {count} archive entries"),
+                Some(&folder_str),
             );
         }
     }
 
-    Ok((entries, total_bytes))
+    Ok((entries, total_bytes, false))
 }
 
 #[tauri::command]
 pub async fn extract_archive(
     app: AppHandle,
+    registry: State<'_, ActiveJobRegistry>,
     job_id: String,
     archive_path: String,
     output_dir: Option<String>,
@@ -717,31 +1009,48 @@ pub async fn extract_archive(
         return Err(format!("Archive file not found: {archive_path}"));
     }
 
-    let mut base_dir = resolve_output_dir(&app, output_dir)?;
-    if auto_sort.unwrap_or(false) {
-        base_dir = base_dir.join(auto_sort_subfolder("archive"));
-        fs::create_dir_all(&base_dir)
-            .map_err(|e| format!("Failed to create auto-sort archive directory: {e}"))?;
-    }
-
     let file_name = source
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("archive")
         .to_lowercase();
+    let archive_fmt = if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
+        "TAR-GZ"
+    } else if file_name.ends_with(".zip") {
+        "ZIP"
+    } else if file_name.ends_with(".tar") {
+        "TAR"
+    } else if file_name.ends_with(".gz") {
+        "GZ"
+    } else {
+        "ARCHIVE"
+    };
+
     let folder_stem = file_name
         .trim_end_matches(".tar.gz")
         .trim_end_matches(".tgz")
         .trim_end_matches(".zip")
         .trim_end_matches(".tar")
         .trim_end_matches(".gz");
-    let dest_root = base_dir.join(if folder_stem.is_empty() {
+    let clean_stem = if folder_stem.is_empty() {
         "extracted"
     } else {
         folder_stem
-    });
-    fs::create_dir_all(&dest_root)
-        .map_err(|e| format!("Failed to create extraction directory: {e}"))?;
+    };
+
+    // Dedicated format folder + unique isolated per-queue subfolder
+    let dest_root = create_isolated_queue_dir(
+        &app,
+        output_dir,
+        auto_sort.unwrap_or(false),
+        "Extracted",
+        archive_fmt,
+        clean_stem,
+        &job_id,
+    )?;
+    let queue_folder_str = dest_root.to_string_lossy().to_string();
+
+    let (_cancel_rx, cancel_flag) = registry.register(&job_id, queue_folder_str.clone());
 
     emit_progress(
         &app,
@@ -749,25 +1058,27 @@ pub async fn extract_archive(
         5.0,
         "extracting",
         "Verifying archive safety (Zip Slip guard)",
+        Some(&queue_folder_str),
     );
 
     let app_clone = app.clone();
     let job_id_clone = job_id.clone();
     let dest_clone = dest_root.clone();
     let source_clone = source.clone();
+    let cancel_flag_clone = Arc::clone(&cancel_flag);
 
-    let (entries, total_bytes) = tokio::task::spawn_blocking(move || {
+    let task_res = tokio::task::spawn_blocking(move || {
         if file_name.ends_with(".zip") {
-            extract_zip_sync(&app_clone, &job_id_clone, &source_clone, &dest_clone)
+            extract_zip_sync(&app_clone, &job_id_clone, &source_clone, &dest_clone, &cancel_flag_clone)
         } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
             let file = File::open(&source_clone)
                 .map_err(|e| format!("Failed to open .tar.gz archive: {e}"))?;
             let decoder = GzDecoder::new(file);
-            extract_tar_reader_sync(&app_clone, &job_id_clone, decoder, &dest_clone)
+            extract_tar_reader_sync(&app_clone, &job_id_clone, decoder, &dest_clone, &cancel_flag_clone)
         } else if file_name.ends_with(".tar") {
             let file = File::open(&source_clone)
                 .map_err(|e| format!("Failed to open .tar archive: {e}"))?;
-            extract_tar_reader_sync(&app_clone, &job_id_clone, file, &dest_clone)
+            extract_tar_reader_sync(&app_clone, &job_id_clone, file, &dest_clone, &cancel_flag_clone)
         } else if file_name.ends_with(".gz") {
             let file = File::open(&source_clone)
                 .map_err(|e| format!("Failed to open .gz file: {e}"))?;
@@ -793,28 +1104,47 @@ pub async fn extract_archive(
                     is_dir: false,
                 }],
                 size,
+                false,
             ))
         } else {
             Err("Unsupported archive extension for native extractor. Supported: .zip, .tar, .tar.gz, .tgz, .gz.".to_string())
         }
     })
-    .await
-    .map_err(|e| format!("Archive extraction task panicked: {e}"))??;
+    .await;
+
+    registry.unregister(&job_id);
+
+    let (entries, total_bytes, stopped) = task_res
+        .map_err(|e| format!("Archive extraction task panicked: {e}"))??;
 
     let file_count = entries.iter().filter(|e| !e.is_dir).count();
-    emit_progress(
-        &app,
-        &job_id,
-        100.0,
-        "completed",
-        format!("Extracted {file_count} files safely"),
-    );
+    if stopped {
+        emit_progress(
+            &app,
+            &job_id,
+            0.0,
+            "stopped",
+            format!("Stopped — {file_count} files preserved in queue folder"),
+            Some(&queue_folder_str),
+        );
+    } else {
+        emit_progress(
+            &app,
+            &job_id,
+            100.0,
+            "completed",
+            format!("Extracted {file_count} files safely"),
+            Some(&queue_folder_str),
+        );
+    }
 
     Ok(ExtractResult {
-        output_dir: dest_root.to_string_lossy().to_string(),
+        output_dir: queue_folder_str.clone(),
+        queue_folder: queue_folder_str,
         file_count,
         total_bytes,
         entries,
+        stopped,
     })
 }
 
@@ -1020,6 +1350,7 @@ fn parse_ytdlp_item_progress(line: &str) -> Option<(usize, usize)> {
 #[tauri::command]
 pub async fn download_url_media(
     app: AppHandle,
+    registry: State<'_, ActiveJobRegistry>,
     job_id: String,
     url: String,
     mode: String,
@@ -1031,16 +1362,30 @@ pub async fn download_url_media(
     let normalized_mode = mode.to_lowercase();
     let normalized_quality = quality.to_lowercase();
 
-    let mut target_dir = resolve_output_dir(&app, output_dir)?;
-    if auto_sort.unwrap_or(false) {
-        target_dir = target_dir.join(auto_sort_subfolder(&normalized_mode));
-        fs::create_dir_all(&target_dir)
-            .map_err(|e| format!("Failed to create auto-sort folder: {e}"))?;
-    }
+    let format_label = match normalized_mode.as_str() {
+        "audio" => "MP3",
+        "images" => "PNG",
+        _ => "MP4",
+    };
+    let url_label = derive_url_label(&clean_url);
+
+    // Dedicated format folder + unique isolated per-queue subfolder
+    let queue_dir = create_isolated_queue_dir(
+        &app,
+        output_dir,
+        auto_sort.unwrap_or(false),
+        "Downloaded",
+        format_label,
+        &url_label,
+        &job_id,
+    )?;
+    let queue_folder_str = queue_dir.to_string_lossy().to_string();
+
+    let (mut cancel_rx, _cancel_flag) = registry.register(&job_id, queue_folder_str.clone());
 
     let yt_dlp_bin = resolve_sidecar_binary(&app, "yt-dlp");
     let ffmpeg_bin = resolve_sidecar_binary(&app, "ffmpeg");
-    let output_template = target_dir
+    let output_template = queue_dir
         .join("%(title).100B [%(id)s].%(ext)s")
         .to_string_lossy()
         .to_string();
@@ -1059,8 +1404,6 @@ pub async fn download_url_media(
         output_template,
     ];
 
-    // Keep --no-playlist for YouTube/standard playlists in video/audio mode,
-    // but allow multi-slide social posts/carousels when extracting galleries or Instagram posts.
     if !is_carousel_friendly && normalized_mode != "images" {
         args.push("--no-playlist".into());
     }
@@ -1116,7 +1459,14 @@ pub async fn download_url_media(
     args.push(clean_url);
     let command_used = format!("yt-dlp {}", args.join(" "));
 
-    emit_progress(&app, &job_id, 5.0, "starting", "Fetching media stream via yt-dlp");
+    emit_progress(
+        &app,
+        &job_id,
+        5.0,
+        "starting",
+        "Fetching media stream via yt-dlp",
+        Some(&queue_folder_str),
+    );
 
     let mut cmd = Command::new(&yt_dlp_bin);
     cmd.args(&args)
@@ -1125,20 +1475,28 @@ pub async fn download_url_media(
         .stderr(Stdio::piped());
     configure_hidden_window(&mut cmd);
 
-    let mut child = cmd.spawn().map_err(|e| {
-        format!(
-            "Could not launch yt-dlp ({}): {e}. Place yt-dlp binary in src-tauri/binaries/ or install on PATH.",
-            yt_dlp_bin.display()
-        )
-    })?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            registry.unregister(&job_id);
+            return Err(format!(
+                "Could not launch yt-dlp ({}): {e}. Place yt-dlp binary in src-tauri/binaries/ or install on PATH.",
+                yt_dlp_bin.display()
+            ));
+        }
+    };
 
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "Failed to read yt-dlp progress stream".to_string())?;
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            registry.unregister(&job_id);
+            return Err("Failed to read yt-dlp progress stream".to_string());
+        }
+    };
     let mut reader = BufReader::new(stdout).lines();
     let mut detected_files: Vec<String> = Vec::new();
     let mut seen_files: HashSet<String> = HashSet::new();
+    let mut was_stopped = false;
 
     let mut record_file = |p: String| {
         let trimmed = p.trim().trim_matches('"').to_string();
@@ -1147,49 +1505,98 @@ pub async fn download_url_media(
         }
     };
 
-    while let Some(line) = reader
-        .next_line()
-        .await
-        .map_err(|e| format!("Error reading yt-dlp output: {e}"))?
-    {
-        if let Some((cur, total)) = parse_ytdlp_item_progress(&line) {
-            let pct = ((cur as f64) / (total as f64) * 92.0).clamp(8.0, 95.0);
-            emit_progress(
-                &app,
-                &job_id,
-                pct,
-                "downloading",
-                format!("Processing slide {cur} of {total}"),
-            );
-        } else if let Some(pct) = parse_ytdlp_percent(&line) {
-            emit_progress(
-                &app,
-                &job_id,
-                pct.min(98.0),
-                "downloading",
-                format!("Downloading asset ({pct:.1}%)"),
-            );
-        }
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                was_stopped = true;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                break;
+            }
+            next_res = reader.next_line() => {
+                let maybe_line = match next_res {
+                    Ok(l) => l,
+                    Err(e) => {
+                        registry.unregister(&job_id);
+                        return Err(format!("Error reading yt-dlp output: {e}"));
+                    }
+                };
+                let Some(line) = maybe_line else {
+                    break;
+                };
 
-        if let Some(dest) = line.strip_prefix("[download] Destination: ") {
-            record_file(dest.to_string());
-        } else if let Some(merged) = line.strip_prefix("[Merger] Merging formats into \"") {
-            record_file(merged.trim_end_matches('"').to_string());
-        } else if let Some(dest) = line.strip_prefix("[ExtractAudio] Destination: ") {
-            record_file(dest.to_string());
-        } else if let Some(conv) = line.strip_prefix("[ThumbnailsConvertor] Converting thumbnail \"")
-        {
-            if let Some(end_quote) = conv.find("\" to ") {
-                let src = &conv[..end_quote];
-                let target_ext = conv[end_quote + 5..].trim();
-                let converted_path = Path::new(src).with_extension(target_ext);
-                record_file(converted_path.to_string_lossy().to_string());
-            }
-        } else if line.starts_with("[info] Writing video thumbnail") {
-            if let Some(idx) = line.find(" to: ") {
-                record_file(line[idx + 5..].to_string());
+                if let Some((cur, total)) = parse_ytdlp_item_progress(&line) {
+                    let pct = ((cur as f64) / (total as f64) * 92.0).clamp(8.0, 95.0);
+                    emit_progress(
+                        &app,
+                        &job_id,
+                        pct,
+                        "downloading",
+                        format!("Processing slide {cur} of {total}"),
+                        Some(&queue_folder_str),
+                    );
+                } else if let Some(pct) = parse_ytdlp_percent(&line) {
+                    emit_progress(
+                        &app,
+                        &job_id,
+                        pct.min(98.0),
+                        "downloading",
+                        format!("Downloading asset ({pct:.1}%)"),
+                        Some(&queue_folder_str),
+                    );
+                }
+
+                if let Some(dest) = line.strip_prefix("[download] Destination: ") {
+                    record_file(dest.to_string());
+                } else if let Some(merged) = line.strip_prefix("[Merger] Merging formats into \"") {
+                    record_file(merged.trim_end_matches('"').to_string());
+                } else if let Some(dest) = line.strip_prefix("[ExtractAudio] Destination: ") {
+                    record_file(dest.to_string());
+                } else if let Some(conv) =
+                    line.strip_prefix("[ThumbnailsConvertor] Converting thumbnail \"")
+                {
+                    if let Some(end_quote) = conv.find("\" to ") {
+                        let src = &conv[..end_quote];
+                        let target_ext = conv[end_quote + 5..].trim();
+                        let converted_path = Path::new(src).with_extension(target_ext);
+                        record_file(converted_path.to_string_lossy().to_string());
+                    }
+                } else if line.starts_with("[info] Writing video thumbnail") {
+                    if let Some(idx) = line.find(" to: ") {
+                        record_file(line[idx + 5..].to_string());
+                    }
+                }
             }
         }
+    }
+
+    registry.unregister(&job_id);
+
+    if was_stopped {
+        // Leave the isolated queue folder and any already-downloaded files untouched
+        let (saved_count, saved_bytes) = dir_files_summary(&queue_dir);
+        let detail = if saved_count > 0 {
+            format!("Stopped — {saved_count} file(s) preserved in queue folder")
+        } else {
+            "Stopped — queue folder preserved".to_string()
+        };
+        emit_progress(
+            &app,
+            &job_id,
+            0.0,
+            "stopped",
+            detail,
+            Some(&queue_folder_str),
+        );
+        return Ok(DownloadResult {
+            output_path: queue_folder_str.clone(),
+            queue_folder: queue_folder_str,
+            output_size: saved_bytes,
+            file_count: saved_count,
+            title: None,
+            command_used,
+            stopped: true,
+        });
     }
 
     let output_result = child
@@ -1197,13 +1604,14 @@ pub async fn download_url_media(
         .await
         .map_err(|e| format!("yt-dlp process failed: {e}"))?;
 
-    // Keep only files that actually exist on disk (e.g. skip temp pre-conversion .jpg removed by yt-dlp)
     let existing_files: Vec<String> = detected_files
         .into_iter()
         .filter(|p| Path::new(p).is_file())
         .collect();
+    let (dir_count, dir_bytes) = dir_files_summary(&queue_dir);
+    let final_count = existing_files.len().max(dir_count);
 
-    if !output_result.status.success() && existing_files.is_empty() {
+    if !output_result.status.success() && final_count == 0 {
         let stderr = String::from_utf8_lossy(&output_result.stderr);
         let useful_error = stderr
             .lines()
@@ -1215,39 +1623,46 @@ pub async fn download_url_media(
         return Err(format!("yt-dlp failed: {useful_error}"));
     }
 
-    let total_size: u64 = existing_files
-        .iter()
-        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
-        .sum();
-
-    let final_path = if existing_files.len() == 1 {
-        existing_files[0].clone()
+    let total_size = if dir_bytes > 0 {
+        dir_bytes
     } else {
-        target_dir.to_string_lossy().to_string()
+        existing_files
+            .iter()
+            .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+            .sum()
     };
 
-    let title = if existing_files.len() > 1 {
-        Some(format!("Saved {} assets locally", existing_files.len()))
+    let done_detail = if final_count > 1 {
+        format!("Saved {final_count} assets in isolated folder")
     } else {
-        Path::new(&final_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(String::from)
+        "Saved in isolated folder".to_string()
     };
 
-    let done_detail = if existing_files.len() > 1 {
-        format!("Saved {} assets locally", existing_files.len())
-    } else {
-        "Asset saved locally".to_string()
-    };
-
-    emit_progress(&app, &job_id, 100.0, "completed", done_detail);
+    emit_progress(
+        &app,
+        &job_id,
+        100.0,
+        "completed",
+        done_detail,
+        Some(&queue_folder_str),
+    );
 
     Ok(DownloadResult {
-        output_path: final_path,
+        output_path: queue_folder_str.clone(),
+        queue_folder: queue_folder_str,
         output_size: total_size,
-        title,
+        file_count: final_count,
+        title: if final_count > 1 {
+            Some(format!("Saved {final_count} assets"))
+        } else {
+            existing_files
+                .first()
+                .and_then(|p| Path::new(p).file_stem())
+                .and_then(|s| s.to_str())
+                .map(String::from)
+        },
         command_used,
+        stopped: false,
     })
 }
 

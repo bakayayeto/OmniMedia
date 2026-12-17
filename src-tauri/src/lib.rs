@@ -7,6 +7,7 @@ pub const EVENT_UPDATE_STATUS: &str = "omnimedia://update-status";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(commands::ActiveJobRegistry::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -16,6 +17,7 @@ pub fn run() {
             commands::extract_archive,
             commands::inspect_url_media,
             commands::download_url_media,
+            commands::cancel_job,
             commands::open_output_folder,
             commands::get_default_output_dir,
             commands::check_sidecars,

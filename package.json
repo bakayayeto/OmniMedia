@@ -1,7 +1,7 @@
 {
   "name": "omnimedia",
   "private": true,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "type": "module",
   "description": "Local-First File Converter, Archive Extractor & Media Productivity Suite",
   "scripts": {

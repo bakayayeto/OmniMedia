@@ -508,7 +508,13 @@ export async function convertImageInBrowser(
 // ============================================================================
 
 export async function listenToProgressEvents(
-  handler: (event: { jobId: string; percent: number; stage: string; detail: string }) => void
+  handler: (event: {
+    jobId: string;
+    percent: number;
+    stage: string;
+    detail: string;
+    queueFolder?: string | null;
+  }) => void
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   const { listen } = await import('@tauri-apps/api/event');
@@ -517,10 +523,21 @@ export async function listenToProgressEvents(
     percent: number;
     stage: string;
     detail: string;
+    queueFolder?: string | null;
   }>('omnimedia-progress', (ev) => {
     handler(ev.payload);
   });
   return unlisten;
+}
+
+export async function cancelDesktopJob(jobId: string): Promise<{
+  jobId: string;
+  queueFolder?: string | null;
+  preserved: boolean;
+} | null> {
+  if (!isTauriRuntime()) return null;
+  const { invoke } = await import('@tauri-apps/api/core');
+  return invoke('cancel_job', { jobId });
 }
 
 export async function getDesktopDefaultOutputDir(): Promise<string> {
@@ -602,9 +619,11 @@ export interface ProcessJobCallbacks {
 }
 
 export interface ProcessJobOutcome {
-  status: 'completed' | 'desktop-required' | 'error';
+  status: 'completed' | 'stopped' | 'desktop-required' | 'error';
   outputPath?: string;
+  queueFolder?: string;
   outputSize?: number;
+  savedFileCount?: number;
   outputBlobUrl?: string;
   outputFileName?: string;
   extractedEntries?: ExtractedEntry[];
@@ -637,9 +656,11 @@ export async function processMediaJob(
       }
       const res = await invoke<{
         outputDir: string;
+        queueFolder: string;
         fileCount: number;
         totalBytes: number;
         entries: ExtractedEntry[];
+        stopped: boolean;
       }>('extract_archive', {
         jobId: job.id,
         archivePath: job.inputPath,
@@ -647,9 +668,11 @@ export async function processMediaJob(
         autoSort: options.autoSort,
       });
       return {
-        status: 'completed',
-        outputPath: res.outputDir,
+        status: res.stopped ? 'stopped' : 'completed',
+        outputPath: res.queueFolder || res.outputDir,
+        queueFolder: res.queueFolder || res.outputDir,
         outputSize: res.totalBytes,
+        savedFileCount: res.fileCount,
         extractedEntries: res.entries,
         extractedFileCount: res.fileCount,
       };
@@ -661,9 +684,12 @@ export async function processMediaJob(
       }
       const res = await invoke<{
         outputPath: string;
+        queueFolder: string;
         outputSize: number;
+        fileCount: number;
         title?: string;
         commandUsed: string;
+        stopped: boolean;
       }>('download_url_media', {
         jobId: job.id,
         url: job.sourceUrl,
@@ -673,9 +699,11 @@ export async function processMediaJob(
         autoSort: options.autoSort,
       });
       return {
-        status: 'completed',
-        outputPath: res.outputPath,
+        status: res.stopped ? 'stopped' : 'completed',
+        outputPath: res.queueFolder || res.outputPath,
+        queueFolder: res.queueFolder || res.outputPath,
         outputSize: res.outputSize,
+        savedFileCount: res.fileCount,
         commandUsed: res.commandUsed,
       };
     }
@@ -689,9 +717,11 @@ export async function processMediaJob(
     }
     const res = await invoke<{
       outputPath: string;
+      queueFolder: string;
       outputSize: number;
       inputSize: number;
       commandUsed: string;
+      stopped: boolean;
     }>('convert_media', {
       jobId: job.id,
       inputPath: job.inputPath,
@@ -701,9 +731,11 @@ export async function processMediaJob(
       autoSort: options.autoSort,
     });
     return {
-      status: 'completed',
-      outputPath: res.outputPath,
+      status: res.stopped ? 'stopped' : 'completed',
+      outputPath: res.queueFolder || res.outputPath,
+      queueFolder: res.queueFolder || res.outputPath,
       outputSize: res.outputSize,
+      savedFileCount: res.stopped ? (res.outputSize > 0 ? 1 : 0) : 1,
       commandUsed: res.commandUsed,
     };
   }

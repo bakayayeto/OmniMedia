@@ -32,6 +32,7 @@ import {
 } from './services/updater';
 import {
   buildCommandPreview,
+  cancelDesktopJob,
   detectJobModeFromExt,
   extractBaseName,
   extractExtension,
@@ -177,8 +178,9 @@ export const App: React.FC = () => {
           job.id === ev.jobId
             ? {
                 ...job,
-                progress: ev.percent,
+                progress: ev.stage === 'stopped' ? job.progress : ev.percent,
                 stageLabel: ev.detail,
+                queueFolder: ev.queueFolder || job.queueFolder,
               }
             : job
         )
@@ -277,11 +279,33 @@ export const App: React.FC = () => {
                 stageLabel:
                   j.mode === 'extractor'
                     ? `Extracted ${outcome.extractedFileCount ?? 0} files safely`
-                    : 'Ready locally',
+                    : outcome.savedFileCount && outcome.savedFileCount > 1
+                      ? `Saved ${outcome.savedFileCount} files in isolated folder`
+                      : 'Saved in isolated folder',
                 outputPath: outcome.outputPath,
+                queueFolder: outcome.queueFolder || j.queueFolder,
                 outputSize: outcome.outputSize,
+                savedFileCount: outcome.savedFileCount,
                 outputBlobUrl: outcome.outputBlobUrl,
                 outputFileName: outcome.outputFileName,
+                extractedEntries: outcome.extractedEntries,
+                extractedFileCount: outcome.extractedFileCount,
+                commandPreview: outcome.commandUsed || j.commandPreview,
+              };
+            }
+
+            if (outcome.status === 'stopped') {
+              return {
+                ...j,
+                status: 'stopped',
+                stageLabel:
+                  outcome.savedFileCount && outcome.savedFileCount > 0
+                    ? `Stopped — ${outcome.savedFileCount} file(s) preserved in folder`
+                    : 'Stopped — queue folder preserved',
+                outputPath: outcome.outputPath,
+                queueFolder: outcome.queueFolder || j.queueFolder,
+                outputSize: outcome.outputSize,
+                savedFileCount: outcome.savedFileCount,
                 extractedEntries: outcome.extractedEntries,
                 extractedFileCount: outcome.extractedFileCount,
                 commandPreview: outcome.commandUsed || j.commandPreview,
@@ -622,10 +646,23 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleStopJob = useCallback((id: string) => {
+    setJobs((prev) =>
+      prev.map((j) =>
+        j.id === id ? { ...j, stageLabel: 'Stopping — preserving queue folder…' } : j
+      )
+    );
+    void cancelDesktopJob(id);
+  }, []);
+
   const handleRemoveJob = (id: string) => {
+    const target = jobsRef.current.find((j) => j.id === id);
+    if (target?.status === 'processing' && desktop) {
+      void cancelDesktopJob(id);
+    }
     setJobs((prev) => {
-      const target = prev.find((j) => j.id === id);
-      if (target) revokeJobUrls(target);
+      const item = prev.find((j) => j.id === id);
+      if (item) revokeJobUrls(item);
       return prev.filter((j) => j.id !== id);
     });
   };
@@ -880,6 +917,7 @@ export const App: React.FC = () => {
           onUpdateJobQuality={handleUpdateJobQuality}
           onUpdateJobUrlMode={handleUpdateJobUrlMode}
           onRunJob={(id) => void runJobById(id)}
+          onStopJob={handleStopJob}
           onRunAll={() => void handleRunAll()}
           onRemoveJob={handleRemoveJob}
           onClearCompleted={handleClearCompleted}

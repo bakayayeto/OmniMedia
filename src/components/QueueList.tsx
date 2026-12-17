@@ -19,6 +19,7 @@ import {
   Music,
   Play,
   RotateCcw,
+  Square,
   Terminal,
   Trash2,
   X,
@@ -52,6 +53,7 @@ interface QueueListProps {
   onUpdateJobQuality: (id: string, quality: QualityPreset) => void;
   onUpdateJobUrlMode: (id: string, urlMode: UrlExtractMode) => void;
   onRunJob: (id: string) => void;
+  onStopJob: (id: string) => void;
   onRunAll: () => void;
   onRemoveJob: (id: string) => void;
   onClearCompleted: () => void;
@@ -101,6 +103,7 @@ export const QueueList: React.FC<QueueListProps> = ({
   onUpdateJobQuality,
   onUpdateJobUrlMode,
   onRunJob,
+  onStopJob,
   onRunAll,
   onRemoveJob,
   onClearCompleted,
@@ -217,9 +220,18 @@ export const QueueList: React.FC<QueueListProps> = ({
               const progressBarColor =
                 job.status === 'completed'
                   ? '#21ffc0'
-                  : job.status === 'error' || job.status === 'desktop-required'
-                    ? '#fb7185'
-                    : modeStyle.barColor;
+                  : job.status === 'stopped'
+                    ? '#f59e0b'
+                    : job.status === 'error' || job.status === 'desktop-required'
+                      ? '#fb7185'
+                      : modeStyle.barColor;
+
+              const shortQueueFolder = job.queueFolder
+                ? job.queueFolder
+                    .split(/[\\/]/)
+                    .slice(-3)
+                    .join('\\')
+                : null;
 
               return (
                 <motion.article
@@ -295,6 +307,28 @@ export const QueueList: React.FC<QueueListProps> = ({
                             <span className="text-[#f59e0b]">
                               {job.extractedFileCount} files extracted
                             </span>
+                          )}
+
+                          {job.savedFileCount !== undefined &&
+                            job.mode === 'url' &&
+                            job.savedFileCount > 0 && (
+                              <span className="text-[#21ffc0]">
+                                {job.savedFileCount} {job.savedFileCount === 1 ? 'file' : 'files'}
+                              </span>
+                            )}
+
+                          {shortQueueFolder && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                job.queueFolder && void openDesktopFolder(job.queueFolder)
+                              }
+                              title={`Isolated queue folder: ${job.queueFolder}`}
+                              className="inline-flex max-w-[260px] items-center gap-1 truncate rounded bg-[#171717] px-1.5 py-0.5 text-[10px] text-[#21ffc0]/90 hover:text-[#21ffc0] hairline-subtle cursor-pointer"
+                            >
+                              <FolderOpen className="h-2.5 w-2.5 shrink-0" />
+                              <span className="truncate">{shortQueueFolder}</span>
+                            </button>
                           )}
 
                           <span className="truncate text-[#888888]">
@@ -429,20 +463,39 @@ export const QueueList: React.FC<QueueListProps> = ({
                       )}
 
                       {isBusy && (
-                        <span className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#171717] px-3 text-xs tabular-mono text-[#fafafa] hairline-subtle">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-[#21ffc0]" />
-                          {Math.round(job.progress)}%
-                        </span>
-                      )}
-
-                      {job.status === 'completed' && (
                         <>
-                          {desktop && job.outputPath && (
+                          <span className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#171717] px-3 text-xs tabular-mono text-[#fafafa] hairline-subtle">
+                            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#21ffc0]" />
+                            {Math.round(job.progress)}%
+                          </span>
+                          {desktop && job.status === 'processing' && (
                             <button
                               type="button"
-                              onClick={() => void openDesktopFolder(job.outputPath!)}
-                              className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-[#21ffc0]/15 px-3 text-xs font-semibold text-[#21ffc0] border border-[#21ffc0]/35 transition hover:bg-[#21ffc0]/25 cursor-pointer"
-                              title="Open output folder"
+                              onClick={() => onStopJob(job.id)}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#f59e0b]/40 bg-[#f59e0b]/15 px-2.5 text-xs font-semibold text-[#f59e0b] transition hover:bg-[#f59e0b]/25 cursor-pointer"
+                              title="Stop this queue and leave its folder untouched"
+                            >
+                              <Square className="h-3 w-3 fill-current" />
+                              Stop
+                            </button>
+                          )}
+                        </>
+                      )}
+
+                      {(job.status === 'completed' || job.status === 'stopped') && (
+                        <>
+                          {desktop && (job.queueFolder || job.outputPath) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void openDesktopFolder((job.queueFolder || job.outputPath)!)
+                              }
+                              className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold border transition cursor-pointer ${
+                                job.status === 'stopped'
+                                  ? 'bg-[#f59e0b]/15 text-[#f59e0b] border-[#f59e0b]/35 hover:bg-[#f59e0b]/25'
+                                  : 'bg-[#21ffc0]/15 text-[#21ffc0] border-[#21ffc0]/35 hover:bg-[#21ffc0]/25'
+                              }`}
+                              title="Open this queue's isolated folder"
                             >
                               <FolderOpen className="h-3.5 w-3.5" />
                               Open Folder
@@ -479,12 +532,14 @@ export const QueueList: React.FC<QueueListProps> = ({
                         </>
                       )}
 
-                      {(job.status === 'error' || job.status === 'completed') && (
+                      {(job.status === 'error' ||
+                        job.status === 'completed' ||
+                        job.status === 'stopped') && (
                         <button
                           type="button"
                           onClick={() => onRunJob(job.id)}
                           className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#171717] text-[#888888] transition hover:text-[#fafafa] hairline-subtle cursor-pointer"
-                          title="Run again"
+                          title="Run again in a new isolated folder"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                         </button>

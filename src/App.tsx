@@ -20,7 +20,9 @@ import {
 import {
   DESKTOP_RELEASE_URL,
   FREE_TIER_LIMITS,
+  fetchLatestDesktopInstaller,
   loadLicenseState,
+  type DesktopInstallerInfo,
 } from './services/licenseService';
 import {
   buildCommandPreview,
@@ -87,6 +89,12 @@ export const App: React.FC = () => {
   const [autoSort, setAutoSort] = useState(false);
   const [sidecars, setSidecars] = useState<SidecarStatus | null>(null);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+  const [installerInfo, setInstallerInfo] = useState<DesktopInstallerInfo>({
+    downloadUrl: DESKTOP_RELEASE_URL,
+    releasePageUrl: DESKTOP_RELEASE_URL,
+    version: null,
+    fileName: null,
+  });
 
   const jobsRef = useRef<MediaJob[]>(jobs);
   jobsRef.current = jobs;
@@ -112,6 +120,18 @@ export const App: React.FC = () => {
       window.removeEventListener('hashchange', handleNavChange);
     };
   }, []);
+
+  // Resolve direct Windows .exe/.msi installer asset in Web mode
+  useEffect(() => {
+    if (desktop) return;
+    let active = true;
+    void fetchLatestDesktopInstaller().then((info) => {
+      if (active) setInstallerInfo(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, [desktop]);
 
   // Initialize Tauri desktop output directory, sidecar check, and live progress listener
   useEffect(() => {
@@ -672,13 +692,20 @@ export const App: React.FC = () => {
 
             {!desktop && (
               <a
-                href={DESKTOP_RELEASE_URL}
+                href={installerInfo.downloadUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="hidden items-center gap-1.5 rounded-lg bg-[#121212] px-2.5 py-1.5 text-xs font-medium text-[#fafafa] transition hover:border-[#21ffc0]/40 hover:text-[#21ffc0] hairline-subtle sm:inline-flex"
+                title={
+                  installerInfo.fileName
+                    ? `Download ${installerInfo.fileName}`
+                    : 'Download OmniMedia Windows Desktop Installer (.exe / .msi)'
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#121212] px-2.5 py-1.5 text-xs font-medium text-[#fafafa] transition hover:border-[#21ffc0]/40 hover:text-[#21ffc0] hairline-subtle"
               >
-                <Download className="h-3.5 w-3.5" />
-                Desktop App
+                <Download className="h-3.5 w-3.5 text-[#21ffc0]" />
+                <span>
+                  Desktop App{installerInfo.version ? ` ${installerInfo.version}` : ''}
+                </span>
               </a>
             )}
 
@@ -776,6 +803,7 @@ export const App: React.FC = () => {
           isPro={license.isPro}
           outputDir={outputDir}
           autoSort={autoSort}
+          desktopDownloadUrl={installerInfo.downloadUrl}
           onChangeOutputDir={() => void handleChangeOutputDir()}
           onToggleAutoSort={handleToggleAutoSort}
           onUpdateJobFormat={handleUpdateJobFormat}

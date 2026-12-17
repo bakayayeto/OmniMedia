@@ -12,6 +12,57 @@ export const FREE_TIER_LIMITS = {
 export const DESKTOP_RELEASE_URL =
   'https://github.com/bakayayeto/OmniMedia/releases/latest';
 
+export const GITHUB_LATEST_RELEASE_API =
+  'https://api.github.com/repos/bakayayeto/OmniMedia/releases/latest';
+
+export interface DesktopInstallerInfo {
+  downloadUrl: string;
+  releasePageUrl: string;
+  version: string | null;
+  fileName: string | null;
+}
+
+/**
+ * Resolves the direct Windows .exe / .msi installer download URL from GitHub Releases,
+ * falling back cleanly to the latest releases page if unavailable.
+ */
+export async function fetchLatestDesktopInstaller(): Promise<DesktopInstallerInfo> {
+  const fallback: DesktopInstallerInfo = {
+    downloadUrl: DESKTOP_RELEASE_URL,
+    releasePageUrl: DESKTOP_RELEASE_URL,
+    version: null,
+    fileName: null,
+  };
+
+  try {
+    const res = await fetch(GITHUB_LATEST_RELEASE_API, {
+      headers: { Accept: 'application/vnd.github+json' },
+    });
+    if (!res.ok) return fallback;
+
+    const data = (await res.json()) as {
+      tag_name?: string;
+      html_url?: string;
+      assets?: Array<{ name?: string; browser_download_url?: string }>;
+    };
+
+    const assets = data.assets ?? [];
+    const preferred =
+      assets.find((a) => /setup\.exe$/i.test(a.name ?? '')) ||
+      assets.find((a) => /\.exe$/i.test(a.name ?? '')) ||
+      assets.find((a) => /\.msi$/i.test(a.name ?? ''));
+
+    return {
+      downloadUrl: preferred?.browser_download_url || data.html_url || DESKTOP_RELEASE_URL,
+      releasePageUrl: data.html_url || DESKTOP_RELEASE_URL,
+      version: data.tag_name || null,
+      fileName: preferred?.name || null,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
 export function formatLicenseKeyInput(raw: string): string {
   const cleaned = raw.toUpperCase().replace(/[^A-Z0-9]/g, '');
   if (!cleaned) return '';

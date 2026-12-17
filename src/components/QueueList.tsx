@@ -39,13 +39,13 @@ import {
   isTauriRuntime,
   openDesktopFolder,
 } from '../services/mediaEngine';
-import { DESKTOP_RELEASE_URL } from '../services/licenseService';
 
 interface QueueListProps {
   jobs: MediaJob[];
   isPro: boolean;
   outputDir: string;
   autoSort: boolean;
+  desktopDownloadUrl: string;
   onChangeOutputDir: () => void;
   onToggleAutoSort: () => void;
   onUpdateJobFormat: (id: string, format: OutputFormat) => void;
@@ -94,6 +94,7 @@ export const QueueList: React.FC<QueueListProps> = ({
   isPro,
   outputDir,
   autoSort,
+  desktopDownloadUrl,
   onChangeOutputDir,
   onToggleAutoSort,
   onUpdateJobFormat,
@@ -548,7 +549,7 @@ export const QueueList: React.FC<QueueListProps> = ({
                         </p>
                       </div>
                       <a
-                        href={DESKTOP_RELEASE_URL}
+                        href={desktopDownloadUrl}
                         target="_blank"
                         rel="noreferrer"
                         className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-[#21ffc0] px-3 py-1.5 text-xs font-semibold text-[#0a0a0a] transition hover:brightness-110"

@@ -38,24 +38,30 @@ jobs:
       - name: Download FFmpeg & yt-dlp Windows sidecar binaries
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $binDir = "src-tauri/binaries"
           New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
-          # Download yt-dlp.exe
-          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
-            -OutFile "$binDir/yt-dlp-x86_64-pc-windows-msvc.exe"
+          # Download yt-dlp.exe directly from GitHub Releases
+          curl.exe -fsSL --retry 3 --retry-delay 2 `
+            -o "$binDir/yt-dlp-x86_64-pc-windows-msvc.exe" `
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 
-          # Download static FFmpeg essentials build and extract ffmpeg.exe
-          $ffmpegZip = "$env:TEMP/ffmpeg-release-essentials.zip"
+          # Download static Windows FFmpeg build directly from BtbN/FFmpeg-Builds on GitHub
+          $ffmpegZip = "$env:TEMP/ffmpeg-win64-gpl.zip"
           $ffmpegExtract = "$env:TEMP/ffmpeg-extract"
-          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
-            -OutFile $ffmpegZip
+          curl.exe -fsSL --retry 3 --retry-delay 2 `
+            -o $ffmpegZip `
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+
           Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
           $ffmpegExe = Get-ChildItem -Path $ffmpegExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           if (-not $ffmpegExe) {
             throw "ffmpeg.exe not found inside downloaded archive"
           }
           Copy-Item $ffmpegExe.FullName -Destination "$binDir/ffmpeg-x86_64-pc-windows-msvc.exe" -Force
+
+          Get-ChildItem $binDir | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: Build Tauri v2 Windows .exe and .msi installers & publish release
         uses: tauri-apps/tauri-action@v0

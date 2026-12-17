@@ -832,10 +832,18 @@ pub async fn inspect_url_media(app: AppHandle, url: String) -> Result<UrlInspect
     let yt_dlp_bin = resolve_sidecar_binary(&app, "yt-dlp");
 
     let mut cmd = Command::new(&yt_dlp_bin);
-    cmd.args(["--dump-json", "--no-download", "--no-playlist", &clean_url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args([
+        "--dump-json",
+        "--no-download",
+        "--ignore-errors",
+        "--ignore-no-formats-error",
+        "--playlist-end",
+        "10",
+        &clean_url,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
     configure_hidden_window(&mut cmd);
 
     let output = cmd.output().await.map_err(|e| {
@@ -845,27 +853,35 @@ pub async fn inspect_url_media(app: AppHandle, url: String) -> Result<UrlInspect
         )
     })?;
 
-    if !output.status.success() {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.trim_start().starts_with('{'))
+        .collect();
+
+    if json_lines.is_empty() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("yt-dlp inspection failed: {}", stderr.trim()));
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("yt-dlp returned no metadata");
+        return Err(format!("yt-dlp inspection failed: {detail}"));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first_json = stdout
-        .lines()
-        .find(|line| line.trim_start().starts_with('{'))
-        .ok_or_else(|| "yt-dlp returned no JSON metadata".to_string())?;
-
+    let first_json = json_lines[0];
     let val: serde_json::Value =
         serde_json::from_str(first_json).map_err(|e| format!("Failed parsing yt-dlp JSON: {e}"))?;
 
     let title = val
-        .get("title")
+        .get("playlist_title")
+        .or_else(|| val.get("title"))
         .and_then(|v| v.as_str())
         .unwrap_or("Untitled Media Asset")
         .to_string();
     let uploader = val
-        .get("uploader")
+        .get("playlist_uploader")
+        .or_else(|| val.get("uploader"))
         .or_else(|| val.get("channel"))
         .and_then(|v| v.as_str())
         .map(String::from);
@@ -877,9 +893,13 @@ pub async fn inspect_url_media(app: AppHandle, url: String) -> Result<UrlInspect
 
     let mut image_assets: Vec<String> = Vec::new();
     let mut seen_imgs = HashSet::new();
-    if let Some(ref thumb) = thumbnail {
-        if seen_imgs.insert(thumb.clone()) {
-            image_assets.push(thumb.clone());
+    for line in &json_lines {
+        if let Ok(item) = serde_json::from_str::<serde_json::Value>(line) {
+            if let Some(u) = item.get("thumbnail").and_then(|v| v.as_str()) {
+                if seen_imgs.insert(u.to_string()) {
+                    image_assets.push(u.to_string());
+                }
+            }
         }
     }
     if let Some(thumbs) = val.get("thumbnails").and_then(|v| v.as_array()) {
@@ -985,6 +1005,18 @@ fn parse_ytdlp_percent(line: &str) -> Option<f64> {
     None
 }
 
+fn parse_ytdlp_item_progress(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("[download] Downloading item ")?;
+    let mut parts = rest.split_whitespace();
+    let current = parts.next()?.parse::<usize>().ok()?;
+    let _of = parts.next()?;
+    let total = parts.next()?.parse::<usize>().ok()?;
+    if total == 0 {
+        return None;
+    }
+    Some((current, total))
+}
+
 #[tauri::command]
 pub async fn download_url_media(
     app: AppHandle,
@@ -1013,13 +1045,25 @@ pub async fn download_url_media(
         .to_string_lossy()
         .to_string();
 
+    let is_carousel_friendly = clean_url.to_lowercase().contains("instagram.com/p/")
+        || clean_url.to_lowercase().contains("instagram.com/reel/")
+        || clean_url.to_lowercase().contains("x.com/")
+        || clean_url.to_lowercase().contains("twitter.com/")
+        || clean_url.to_lowercase().contains("tiktok.com/");
+
     let mut args: Vec<String> = vec![
         "--newline".into(),
         "--progress".into(),
-        "--no-playlist".into(),
+        "--ignore-errors".into(),
         "-o".into(),
         output_template,
     ];
+
+    // Keep --no-playlist for YouTube/standard playlists in video/audio mode,
+    // but allow multi-slide social posts/carousels when extracting galleries or Instagram posts.
+    if !is_carousel_friendly && normalized_mode != "images" {
+        args.push("--no-playlist".into());
+    }
 
     if ffmpeg_bin.is_file() {
         if let Some(parent) = ffmpeg_bin.parent() {
@@ -1047,6 +1091,7 @@ pub async fn download_url_media(
         }
         "images" => {
             args.extend([
+                "--ignore-no-formats-error".into(),
                 "--write-thumbnail".into(),
                 "--convert-thumbnails".into(),
                 "png".into(),
@@ -1071,7 +1116,7 @@ pub async fn download_url_media(
     args.push(clean_url);
     let command_used = format!("yt-dlp {}", args.join(" "));
 
-    emit_progress(&app, &job_id, 3.0, "starting", "Fetching media stream via yt-dlp");
+    emit_progress(&app, &job_id, 5.0, "starting", "Fetching media stream via yt-dlp");
 
     let mut cmd = Command::new(&yt_dlp_bin);
     cmd.args(&args)
@@ -1092,14 +1137,31 @@ pub async fn download_url_media(
         .take()
         .ok_or_else(|| "Failed to read yt-dlp progress stream".to_string())?;
     let mut reader = BufReader::new(stdout).lines();
-    let mut detected_output_path: Option<String> = None;
+    let mut detected_files: Vec<String> = Vec::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+
+    let mut record_file = |p: String| {
+        let trimmed = p.trim().trim_matches('"').to_string();
+        if !trimmed.is_empty() && seen_files.insert(trimmed.clone()) {
+            detected_files.push(trimmed);
+        }
+    };
 
     while let Some(line) = reader
         .next_line()
         .await
         .map_err(|e| format!("Error reading yt-dlp output: {e}"))?
     {
-        if let Some(pct) = parse_ytdlp_percent(&line) {
+        if let Some((cur, total)) = parse_ytdlp_item_progress(&line) {
+            let pct = ((cur as f64) / (total as f64) * 92.0).clamp(8.0, 95.0);
+            emit_progress(
+                &app,
+                &job_id,
+                pct,
+                "downloading",
+                format!("Processing slide {cur} of {total}"),
+            );
+        } else if let Some(pct) = parse_ytdlp_percent(&line) {
             emit_progress(
                 &app,
                 &job_id,
@@ -1108,12 +1170,25 @@ pub async fn download_url_media(
                 format!("Downloading asset ({pct:.1}%)"),
             );
         }
+
         if let Some(dest) = line.strip_prefix("[download] Destination: ") {
-            detected_output_path = Some(dest.trim().to_string());
+            record_file(dest.to_string());
         } else if let Some(merged) = line.strip_prefix("[Merger] Merging formats into \"") {
-            detected_output_path = Some(merged.trim_end_matches('"').to_string());
+            record_file(merged.trim_end_matches('"').to_string());
         } else if let Some(dest) = line.strip_prefix("[ExtractAudio] Destination: ") {
-            detected_output_path = Some(dest.trim().to_string());
+            record_file(dest.to_string());
+        } else if let Some(conv) = line.strip_prefix("[ThumbnailsConvertor] Converting thumbnail \"")
+        {
+            if let Some(end_quote) = conv.find("\" to ") {
+                let src = &conv[..end_quote];
+                let target_ext = conv[end_quote + 5..].trim();
+                let converted_path = Path::new(src).with_extension(target_ext);
+                record_file(converted_path.to_string_lossy().to_string());
+            }
+        } else if line.starts_with("[info] Writing video thumbnail") {
+            if let Some(idx) = line.find(" to: ") {
+                record_file(line[idx + 5..].to_string());
+            }
         }
     }
 
@@ -1122,23 +1197,55 @@ pub async fn download_url_media(
         .await
         .map_err(|e| format!("yt-dlp process failed: {e}"))?;
 
-    if !output_result.status.success() {
+    // Keep only files that actually exist on disk (e.g. skip temp pre-conversion .jpg removed by yt-dlp)
+    let existing_files: Vec<String> = detected_files
+        .into_iter()
+        .filter(|p| Path::new(p).is_file())
+        .collect();
+
+    if !output_result.status.success() && existing_files.is_empty() {
         let stderr = String::from_utf8_lossy(&output_result.stderr);
-        return Err(format!("yt-dlp failed: {}", stderr.trim()));
+        let useful_error = stderr
+            .lines()
+            .filter(|l| l.contains("ERROR:") || !l.trim().is_empty())
+            .last()
+            .unwrap_or("No downloadable media found at this URL.")
+            .trim()
+            .to_string();
+        return Err(format!("yt-dlp failed: {useful_error}"));
     }
 
-    let final_path = detected_output_path.unwrap_or_else(|| target_dir.to_string_lossy().to_string());
-    let output_size = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
-    let title = Path::new(&final_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(String::from);
+    let total_size: u64 = existing_files
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
 
-    emit_progress(&app, &job_id, 100.0, "completed", "Asset saved locally");
+    let final_path = if existing_files.len() == 1 {
+        existing_files[0].clone()
+    } else {
+        target_dir.to_string_lossy().to_string()
+    };
+
+    let title = if existing_files.len() > 1 {
+        Some(format!("Saved {} assets locally", existing_files.len()))
+    } else {
+        Path::new(&final_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(String::from)
+    };
+
+    let done_detail = if existing_files.len() > 1 {
+        format!("Saved {} assets locally", existing_files.len())
+    } else {
+        "Asset saved locally".to_string()
+    };
+
+    emit_progress(&app, &job_id, 100.0, "completed", done_detail);
 
     Ok(DownloadResult {
         output_path: final_path,
-        output_size,
+        output_size: total_size,
         title,
         command_used,
     })

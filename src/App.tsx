@@ -56,6 +56,16 @@ function createJobId(): string {
   return `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function extractErrorMessage(err: unknown): string {
+  if (typeof err === 'string' && err.trim().length > 0) return err.trim();
+  if (err instanceof Error && err.message.trim().length > 0) return err.message.trim();
+  if (err && typeof err === 'object' && 'message' in err) {
+    const m = (err as { message?: unknown }).message;
+    if (typeof m === 'string' && m.trim().length > 0) return m.trim();
+  }
+  return 'Unexpected processing error.';
+}
+
 function revokeJobUrls(job: MediaJob): void {
   if (job.thumbnailUrl?.startsWith('blob:')) {
     URL.revokeObjectURL(job.thumbnailUrl);
@@ -276,8 +286,7 @@ export const App: React.FC = () => {
           })
         );
       } catch (err) {
-        const message =
-          err instanceof Error ? err.message : 'Unexpected processing error.';
+        const message = extractErrorMessage(err);
         setJobs((prev) =>
           prev.map((j) =>
             j.id === id
@@ -489,6 +498,7 @@ export const App: React.FC = () => {
             );
           })
           .catch((err) => {
+            const msg = extractErrorMessage(err);
             setJobs((prev) =>
               prev.map((j) =>
                 j.id === id
@@ -496,10 +506,7 @@ export const App: React.FC = () => {
                       ...j,
                       status: 'queued',
                       progress: 0,
-                      stageLabel:
-                        err instanceof Error
-                          ? `Inspect skipped (${err.message.slice(0, 60)})`
-                          : 'Ready to save locally',
+                      stageLabel: `Inspect note: ${msg.slice(0, 72)}`,
                     }
                   : j
               )

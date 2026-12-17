@@ -176,7 +176,7 @@ export function buildCommandPreview(params: {
       return `yt-dlp -x --audio-format mp3 --audio-quality ${q} "${safeUrl}"`;
     }
     if (urlMode === 'images') {
-      return `yt-dlp --write-thumbnail --convert-thumbnails png --skip-download "${safeUrl}"`;
+      return `yt-dlp --ignore-errors --ignore-no-formats-error --write-thumbnail --convert-thumbnails png --skip-download "${safeUrl}"`;
     }
     const sel =
       quality === 'lossless'

@@ -1,6 +1,6 @@
 [package]
 name = "omnimedia"
-version = "0.1.0"
+version = "0.1.1"
 description = "OmniMedia — Local-First File Converter, Archive Extractor & Media Productivity Suite"
 authors = ["OmniMedia"]
 edition = "2021"

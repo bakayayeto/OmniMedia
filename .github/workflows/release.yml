@@ -1,0 +1,75 @@
+name: Release OmniMedia Desktop (Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer (.exe & .msi)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Download FFmpeg & yt-dlp Windows sidecar binaries
+        shell: pwsh
+        run: |
+          $binDir = "src-tauri/binaries"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+
+          # Download yt-dlp.exe
+          Invoke-WebRequest -Uri "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" `
+            -OutFile "$binDir/yt-dlp-x86_64-pc-windows-msvc.exe"
+
+          # Download static FFmpeg essentials build and extract ffmpeg.exe
+          $ffmpegZip = "$env:TEMP/ffmpeg-release-essentials.zip"
+          $ffmpegExtract = "$env:TEMP/ffmpeg-extract"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" `
+            -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
+          $ffmpegExe = Get-ChildItem -Path $ffmpegExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          if (-not $ffmpegExe) {
+            throw "ffmpeg.exe not found inside downloaded archive"
+          }
+          Copy-Item $ffmpegExe.FullName -Destination "$binDir/ffmpeg-x86_64-pc-windows-msvc.exe" -Force
+
+      - name: Build Tauri v2 Windows .exe and .msi installers & publish release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: 'OmniMedia ${{ github.ref_name }}'
+          releaseBody: |
+            ## OmniMedia — Local Media & File Productivity Suite
+
+            - 100% local-first FFmpeg media conversion & yt-dlp asset backup
+            - Native Rust ZIP/TAR/GZ extraction with Zip Slip protection
+            - Includes Windows `.exe` (NSIS) and `.msi` installers with bundled sidecars
+          releaseDraft: false
+          prerelease: false
+          args: '--config src-tauri/tauri.sidecars.conf.json'

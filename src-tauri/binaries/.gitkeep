@@ -1,0 +1,4 @@
+# Place target-triple suffixed sidecar binaries here before running a bundled release build:
+# - ffmpeg-x86_64-pc-windows-msvc.exe
+# - yt-dlp-x86_64-pc-windows-msvc.exe
+# See README.md for full instructions.

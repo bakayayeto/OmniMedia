@@ -1,7 +1,7 @@
 {
   "name": "omnimedia",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "Local-First File Converter, Archive Extractor & Media Productivity Suite",
   "scripts": {
@@ -15,7 +15,9 @@
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-shell": "^2.2.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "fflate": "^0.8.2",
     "framer-motion": "^12.4.7",
     "lucide-react": "^0.475.0",

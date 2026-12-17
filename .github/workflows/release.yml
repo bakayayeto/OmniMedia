@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows Installer (.exe & .msi)
+    name: Build Signed Windows Installer (.exe & .msi)
     runs-on: windows-latest
 
     steps:
@@ -63,19 +63,22 @@ jobs:
 
           Get-ChildItem $binDir | Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: Build Tauri v2 Windows .exe and .msi installers & publish release
+      - name: Build Tauri v2 Signed Windows .exe & .msi installers + latest.json
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: 'OmniMedia ${{ github.ref_name }}'
+          tagName: v__VERSION__
+          releaseName: 'OmniMedia v__VERSION__'
           releaseBody: |
-            ## OmniMedia — Local Media & File Productivity Suite
+            ## OmniMedia v__VERSION__ — Local Media & File Productivity Suite
 
-            - 100% local-first FFmpeg media conversion & yt-dlp asset backup
+            - Signed Windows `.exe` (NSIS) & `.msi` installers with Ed25519 silent startup auto-updates
+            - 100% local-first FFmpeg media conversion & yt-dlp asset/carousel backup
             - Native Rust ZIP/TAR/GZ extraction with Zip Slip protection
-            - Includes Windows `.exe` (NSIS) and `.msi` installers with bundled sidecars
           releaseDraft: false
           prerelease: false
+          includeUpdaterJson: true
           args: '--config src-tauri/tauri.sidecars.conf.json'

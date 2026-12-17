@@ -6,6 +6,7 @@ import {
   Globe,
   HardDrive,
   Lock,
+  RefreshCw,
   Sparkles,
 } from 'lucide-react';
 import { OmniDropzone } from './components/OmniDropzone';
@@ -24,6 +25,11 @@ import {
   loadLicenseState,
   type DesktopInstallerInfo,
 } from './services/licenseService';
+import {
+  checkAndInstallDesktopUpdate,
+  getDesktopAppVersion,
+  listenToUpdateStatus,
+} from './services/updater';
 import {
   buildCommandPreview,
   detectJobModeFromExt,
@@ -99,6 +105,9 @@ export const App: React.FC = () => {
   const [autoSort, setAutoSort] = useState(false);
   const [sidecars, setSidecars] = useState<SidecarStatus | null>(null);
   const [bannerNotice, setBannerNotice] = useState<string | null>(null);
+  const [appVersion, setAppVersion] = useState<string | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installerInfo, setInstallerInfo] = useState<DesktopInstallerInfo>({
     downloadUrl: DESKTOP_RELEASE_URL,
     releasePageUrl: DESKTOP_RELEASE_URL,
@@ -155,7 +164,13 @@ export const App: React.FC = () => {
       .then((status) => setSidecars(status))
       .catch(() => {});
 
+    void getDesktopAppVersion()
+      .then((ver) => setAppVersion(ver))
+      .catch(() => {});
+
     let unlisten: (() => void) | undefined;
+    let unlistenUpdate: (() => void) | undefined;
+
     void listenToProgressEvents((ev) => {
       setJobs((prev) =>
         prev.map((job) =>
@@ -172,8 +187,15 @@ export const App: React.FC = () => {
       unlisten = fn;
     });
 
+    void listenToUpdateStatus((status) => {
+      setUpdateStatus(status);
+    }).then((fn) => {
+      unlistenUpdate = fn;
+    });
+
     return () => {
       unlisten?.();
+      unlistenUpdate?.();
     };
   }, [desktop]);
 
@@ -630,6 +652,27 @@ export const App: React.FC = () => {
     setAutoSort((prev) => !prev);
   };
 
+  const handleManualUpdateCheck = async () => {
+    if (!desktop || checkingUpdate) return;
+    setCheckingUpdate(true);
+    try {
+      const outcome = await checkAndInstallDesktopUpdate((msg) => setUpdateStatus(msg));
+      if (outcome === 'up-to-date') {
+        setTimeout(() => {
+          setUpdateStatus((cur) => (cur === 'OmniMedia is up to date.' ? null : cur));
+        }, 3200);
+      }
+    } catch (err) {
+      const msg = extractErrorMessage(err);
+      setUpdateStatus(`Update check note: ${msg}`);
+      setTimeout(() => {
+        setUpdateStatus((cur) => (cur?.startsWith('Update check note:') ? null : cur));
+      }, 5000);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-[#0a0a0a] text-[#fafafa] flex flex-col">
       {/* Slim Top Utility Header */}
@@ -695,6 +738,19 @@ export const App: React.FC = () => {
                 />
                 <span>yt-dlp</span>
               </div>
+            )}
+
+            {desktop && (
+              <button
+                type="button"
+                disabled={checkingUpdate}
+                onClick={() => void handleManualUpdateCheck()}
+                title="Check GitHub Releases for signed Ed25519 updates"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#121212] px-2.5 py-1.5 text-[11px] font-medium tabular-mono text-[#888888] transition hover:border-[#21ffc0]/40 hover:text-[#21ffc0] hairline-subtle cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${checkingUpdate ? 'animate-spin text-[#21ffc0]' : ''}`} />
+                <span>{appVersion ? `v${appVersion}` : 'Update'}</span>
+              </button>
             )}
 
             {!desktop && (
@@ -787,6 +843,13 @@ export const App: React.FC = () => {
             })}
           </nav>
         </div>
+
+        {/* Signed Auto-Updater Status Banner (Desktop) */}
+        {updateStatus && (
+          <div className="flex items-center justify-between gap-2 rounded-lg border border-[#21ffc0]/35 bg-[#21ffc0]/10 px-3.5 py-2 text-xs tabular-mono text-[#21ffc0]">
+            <span>{updateStatus}</span>
+          </div>
+        )}
 
         {/* Transient Notice */}
         {bannerNotice && (
